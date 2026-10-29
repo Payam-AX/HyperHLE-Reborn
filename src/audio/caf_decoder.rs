@@ -365,7 +365,7 @@ fn decode_caf_to_pcm_inner(file: Cursor<Vec<u8>>) -> Result<SymphoniaDecodedToPc
 ///   `else { BIAS - t }`                     — negative sample (return negated)
 ///
 /// Reference: ITU-T Rec. G.711 (11/88); Sun Microsystems g711.c (public domain).
-fn ulaw_to_linear(u_val: u8) -> i16 {
+pub(super) fn ulaw_to_linear(u_val: u8) -> i16 {
     // Un-complement to obtain the normal µ-law value.
     let u_val = !u_val;
 
@@ -403,7 +403,7 @@ fn ulaw_to_linear(u_val: u8) -> i16 {
 /// Output range ≈ ±32256.
 ///
 /// Reference: ITU-T Rec. G.711 (11/88); Sun Microsystems g711.c (public domain).
-fn alaw_to_linear(a_val: u8) -> i16 {
+pub(super) fn alaw_to_linear(a_val: u8) -> i16 {
     // Restore even-bit inversion used in A-law transmission.
     let a_val = a_val ^ 0x55;
 

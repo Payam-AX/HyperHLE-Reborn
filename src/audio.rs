@@ -7,6 +7,7 @@
 
 //! Audio file decoding and OpenAL bindings.
 
+mod aifc_decoder;
 mod caf_decoder;
 mod ima4;
 pub mod mic;
@@ -21,6 +22,7 @@ use std::io::Cursor;
 
 pub(crate) fn decode_host_caf(bytes: Vec<u8>) -> Result<(Vec<u8>, u32, u32), ()> {
     let pcm = caf_decoder::decode_caf_to_pcm(Cursor::new(bytes.clone()))
+        .or_else(|_| aifc_decoder::decode_aiff_to_pcm(Cursor::new(bytes.clone())))
         .or_else(|_| symphonia_formats::decode_symphonia_to_pcm(Cursor::new(bytes)))?;
     Ok((pcm.bytes, pcm.sample_rate, pcm.channels))
 }
@@ -318,6 +320,16 @@ impl AudioFile {
                 return Ok(AudioFileInner::Aac(aac));
             }
             if let Ok(pcm) = caf_decoder::decode_caf_to_pcm(Cursor::new(bytes.clone())) {
+                return Ok(AudioFileInner::Symphonia(pcm));
+            }
+        }
+
+        // AIFF / AIFF-C (e.g. World of Goo's `.aifc` sound effects). Symphonia's
+        // AIFF demuxer rejects AIFF-C compression types such as `ima4`/`sowt`,
+        // so try our own decoder first and let Symphonia handle anything it
+        // refuses.
+        if aifc_decoder::is_aiff(&bytes) {
+            if let Ok(pcm) = aifc_decoder::decode_aiff_to_pcm(Cursor::new(bytes.clone())) {
                 return Ok(AudioFileInner::Symphonia(pcm));
             }
         }

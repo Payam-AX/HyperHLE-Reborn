@@ -452,6 +452,13 @@ Other options:
         should NOT enable this flag, because real ES 2.0 has no fixed-function
         pipeline.
 
+    --fake-game-center
+    --no-fake-game-center
+        Make GKLocalPlayer report as authenticated and call authentication
+        handlers with no error, instead of failing with GKErrorNotAuthenticated.
+        There is no real Game Center: achievements, scores and matchmaking stay
+        stubbed. Disabled by default.
+
     --allow-network-access
     --no-network-access
         Allow apps running in touchHLE to access the Internet and the local network,

@@ -286,6 +286,8 @@ pub struct Options {
     /// Apps that are ES 2.0-only will fail to create a context with this set.
     pub force_gles1_context: bool,
     pub network_access: bool,
+    /// Pretend the GameKit local player is signed in (`--fake-game-center`).
+    pub fake_game_center: bool,
     pub popup_errors: bool,
     pub dumping_options: DumpingOptions,
     pub dumping_file: PathBuf,
@@ -423,6 +425,7 @@ impl Default for Options {
                 })
                 .unwrap_or(false),
             network_access: false,
+            fake_game_center: false,
             popup_errors: true,
             dumping_options: Default::default(),
             dumping_file: crate::paths::user_data_base_path().join("DUMP.txt"),
@@ -751,6 +754,10 @@ impl Options {
             self.network_access = true;
         } else if arg == "--no-network-access" {
             self.network_access = false;
+        } else if arg == "--fake-game-center" {
+            self.fake_game_center = true;
+        } else if arg == "--no-fake-game-center" {
+            self.fake_game_center = false;
         } else if arg == "--no-error-popup" {
             self.popup_errors = false;
         } else if let Some(values) = arg.strip_prefix("--dump=") {
