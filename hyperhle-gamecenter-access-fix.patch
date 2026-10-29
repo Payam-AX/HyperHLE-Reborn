@@ -1,0 +1,438 @@
+diff --git a/OPTIONS_HELP.txt b/OPTIONS_HELP.txt
+index 4f0a8ce..ba86540 100644
+--- a/OPTIONS_HELP.txt
++++ b/OPTIONS_HELP.txt
+@@ -433,6 +433,13 @@ Other options:
+         should NOT enable this flag, because real ES 2.0 has no fixed-function
+         pipeline.
+ 
++    --fake-game-center
++    --no-fake-game-center
++        Make GKLocalPlayer report as authenticated and call authentication
++        handlers with no error, instead of failing with GKErrorNotAuthenticated.
++        There is no real Game Center: achievements, scores and matchmaking stay
++        stubbed. Disabled by default.
++
+     --allow-network-access
+     --no-network-access
+         Allow apps running in touchHLE to access the Internet and the local network,
+diff --git a/src/audio.rs b/src/audio.rs
+index c39813d..6ce0f23 100644
+--- a/src/audio.rs
++++ b/src/audio.rs
+@@ -7,6 +7,7 @@
+ 
+ //! Audio file decoding and OpenAL bindings.
+ 
++mod aifc_decoder;
+ mod caf_decoder;
+ mod ima4;
+ pub mod mic;
+@@ -21,6 +22,7 @@ use std::io::Cursor;
+ 
+ pub(crate) fn decode_host_caf(bytes: Vec<u8>) -> Result<(Vec<u8>, u32, u32), ()> {
+     let pcm = caf_decoder::decode_caf_to_pcm(Cursor::new(bytes.clone()))
++        .or_else(|_| aifc_decoder::decode_aiff_to_pcm(Cursor::new(bytes.clone())))
+         .or_else(|_| symphonia_formats::decode_symphonia_to_pcm(Cursor::new(bytes)))?;
+     Ok((pcm.bytes, pcm.sample_rate, pcm.channels))
+ }
+@@ -322,6 +324,16 @@ impl AudioFile {
+             }
+         }
+ 
++        // AIFF / AIFF-C (e.g. World of Goo's `.aifc` sound effects). Symphonia's
++        // AIFF demuxer rejects AIFF-C compression types such as `ima4`/`sowt`,
++        // so try our own decoder first and let Symphonia handle anything it
++        // refuses.
++        if aifc_decoder::is_aiff(&bytes) {
++            if let Ok(pcm) = aifc_decoder::decode_aiff_to_pcm(Cursor::new(bytes.clone())) {
++                return Ok(AudioFileInner::Symphonia(pcm));
++            }
++        }
++
+         // Attempt to decode WAV files with µ-law (WAVE_FORMAT_MULAW=7) or
+         // A-law (WAVE_FORMAT_ALAW=6) encoding, which Symphonia's RIFF demuxer
+         // does not support. These are common in older iPhone OS games.
+diff --git a/src/audio/aifc_decoder.rs b/src/audio/aifc_decoder.rs
+new file mode 100644
+index 0000000..b8e1e1c
+--- /dev/null
++++ b/src/audio/aifc_decoder.rs
+@@ -0,0 +1,264 @@
++/*
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0.
++ * If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
++ */
++//! Decoder for AIFF and AIFF-C (`.aif`, `.aiff`, `.aifc`) files.
++//!
++//! Symphonia's AIFF demuxer only handles plain big-endian PCM, so iOS apps that
++//! ship AIFF-C sound effects (e.g. World of Goo, whose `.aifc` files fail with
++//! "aifc: compression type not supported") end up silent. This decoder handles
++//! the compression types seen in practice:
++//!
++//! - `NONE` / `twos`: big-endian signed PCM (8/16/24/32-bit)
++//! - `sowt`: little-endian signed PCM
++//! - `fl32` / `FL32`: 32-bit big-endian float PCM
++//! - `ima4`: Apple IMA4 ADPCM (4:1)
++//! - `ulaw` / `ULAW`, `alaw` / `ALAW`: G.711 companded audio
++//!
++//! Output is 16-bit little-endian interleaved PCM, in the same shape that
++//! [`SymphoniaDecodedToPcm`] uses for the other decoders.
++//!
++//! Format reference: Apple's "Audio Interchange File Format: AIFF" (1989) and
++//! the AIFF-C draft specification (1991).
++
++use super::caf_decoder::{alaw_to_linear, ulaw_to_linear};
++use super::ima4::decode_ima4;
++use super::symphonia_formats::SymphoniaDecodedToPcm;
++use std::io::Cursor;
++use std::panic::AssertUnwindSafe;
++
++/// Returns true if `bytes` starts with an AIFF or AIFF-C `FORM` header.
++pub fn is_aiff(bytes: &[u8]) -> bool {
++    bytes.len() >= 12 && &bytes[0..4] == b"FORM" && matches!(&bytes[8..12], b"AIFF" | b"AIFC")
++}
++
++pub fn decode_aiff_to_pcm(file: Cursor<Vec<u8>>) -> Result<SymphoniaDecodedToPcm, ()> {
++    let bytes = file.into_inner();
++    match std::panic::catch_unwind(AssertUnwindSafe(|| decode_inner(&bytes))) {
++        Ok(Ok(pcm)) => Ok(pcm),
++        Ok(Err(why)) => {
++            log!("aifc_decoder: refusing this AIFF file: {}", why);
++            Err(())
++        }
++        Err(_) => {
++            log!("aifc_decoder: panic while decoding AIFF (falling through)");
++            Err(())
++        }
++    }
++}
++
++/// Decode an 80-bit IEEE 754 extended-precision big-endian float (used for the
++/// sample rate in the `COMM` chunk).
++fn read_extended(b: &[u8]) -> f64 {
++    let sign_exp = u16::from_be_bytes([b[0], b[1]]);
++    let exponent = (sign_exp & 0x7fff) as i32;
++    let mantissa = u64::from_be_bytes(b[2..10].try_into().unwrap());
++    if exponent == 0 && mantissa == 0 {
++        return 0.0;
++    }
++    let value = (mantissa as f64) * 2f64.powi(exponent - 16383 - 63);
++    if sign_exp & 0x8000 != 0 {
++        -value
++    } else {
++        value
++    }
++}
++
++fn decode_inner(bytes: &[u8]) -> Result<SymphoniaDecodedToPcm, &'static str> {
++    if !is_aiff(bytes) {
++        return Err("not an AIFF/AIFF-C file");
++    }
++    let is_aifc = &bytes[8..12] == b"AIFC";
++
++    let mut comm: Option<(u16, u32, u16, f64, [u8; 4])> = None;
++    let mut ssnd: Option<&[u8]> = None;
++
++    let mut pos = 12usize;
++    while pos + 8 <= bytes.len() {
++        let id = &bytes[pos..pos + 4];
++        let size = u32::from_be_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
++        let body_start = pos + 8;
++        let body_end = body_start.saturating_add(size).min(bytes.len());
++        let body = &bytes[body_start..body_end];
++        match id {
++            b"COMM" => {
++                if body.len() < 18 {
++                    return Err("COMM chunk too short");
++                }
++                let channels = u16::from_be_bytes([body[0], body[1]]);
++                let frames = u32::from_be_bytes(body[2..6].try_into().unwrap());
++                let bits = u16::from_be_bytes([body[6], body[7]]);
++                let rate = read_extended(&body[8..18]);
++                let comp: [u8; 4] = if is_aifc {
++                    if body.len() < 22 {
++                        return Err("AIFC COMM chunk too short");
++                    }
++                    body[18..22].try_into().unwrap()
++                } else {
++                    *b"NONE"
++                };
++                comm = Some((channels, frames, bits, rate, comp));
++            }
++            b"SSND" => {
++                if body.len() < 8 {
++                    return Err("SSND chunk too short");
++                }
++                let offset = u32::from_be_bytes(body[0..4].try_into().unwrap()) as usize;
++                let data_start = 8usize.saturating_add(offset).min(body.len());
++                ssnd = Some(&body[data_start..]);
++            }
++            _ => {}
++        }
++        // Chunks are padded to an even size.
++        pos = body_start.saturating_add(size).saturating_add(size & 1);
++    }
++
++    let (channels, frames, bits, rate, comp) = comm.ok_or("no COMM chunk")?;
++    let data = ssnd.ok_or("no SSND chunk")?;
++    let sample_rate = rate.round() as u32;
++    if channels == 0 || sample_rate == 0 {
++        return Err("zero channels or sample rate");
++    }
++    let ch = channels as usize;
++    let frames = frames as usize;
++
++    log!(
++        "aifc_decoder: compression={:?}, sample_rate={}, channels={}, bits={}, frames={}",
++        String::from_utf8_lossy(&comp),
++        sample_rate,
++        channels,
++        bits,
++        frames
++    );
++
++    let mut out: Vec<u8> = Vec::new();
++    match &comp {
++        b"NONE" | b"twos" | b"sowt" => {
++            let little = &comp == b"sowt";
++            let width = match bits {
++                1..=8 => 1usize,
++                9..=16 => 2,
++                17..=24 => 3,
++                25..=32 => 4,
++                _ => return Err("unsupported PCM sample size"),
++            };
++            let n = (data.len() / width).min(frames.saturating_mul(ch));
++            out.reserve(n * 2);
++            for s in data.chunks_exact(width).take(n) {
++                let v: i16 = match (width, little) {
++                    (1, _) => ((s[0] as i8 as i16) << 8) as i16,
++                    (2, false) => i16::from_be_bytes([s[0], s[1]]),
++                    (2, true) => i16::from_le_bytes([s[0], s[1]]),
++                    (3, false) => i16::from_be_bytes([s[0], s[1]]),
++                    (3, true) => i16::from_le_bytes([s[1], s[2]]),
++                    (4, false) => i16::from_be_bytes([s[0], s[1]]),
++                    (4, true) => i16::from_le_bytes([s[2], s[3]]),
++                    _ => unreachable!(),
++                };
++                out.extend_from_slice(&v.to_le_bytes());
++            }
++        }
++        b"fl32" | b"FL32" => {
++            let n = (data.len() / 4).min(frames.saturating_mul(ch));
++            for s in data.chunks_exact(4).take(n) {
++                let f = f32::from_be_bytes([s[0], s[1], s[2], s[3]]);
++                let v = (f.clamp(-1.0, 1.0) * 32767.0) as i16;
++                out.extend_from_slice(&v.to_le_bytes());
++            }
++        }
++        b"ulaw" | b"ULAW" | b"alaw" | b"ALAW" => {
++            let ulaw = matches!(&comp, b"ulaw" | b"ULAW");
++            let n = data.len().min(frames.saturating_mul(ch));
++            for &b in &data[..n] {
++                let v = if ulaw { ulaw_to_linear(b) } else { alaw_to_linear(b) };
++                out.extend_from_slice(&v.to_le_bytes());
++            }
++        }
++        b"ima4" => {
++            if ch > 2 {
++                return Err("IMA4 with >2 channels is not supported");
++            }
++            // Each 64-frame block is stored as one 34-byte packet per channel,
++            // channels interleaved block by block.
++            let block = 34 * ch;
++            let mut decoded: Vec<[i16; 64]> = Vec::new();
++            for blk in data.chunks_exact(block) {
++                for c in 0..ch {
++                    let pkt: &[u8; 34] = blk[c * 34..(c + 1) * 34].try_into().unwrap();
++                    decoded.push(decode_ima4(pkt));
++                }
++            }
++            let blocks = decoded.len() / ch;
++            let total_frames = (blocks * 64).min(if frames > 0 { frames } else { usize::MAX });
++            out.reserve(total_frames * ch * 2);
++            for f in 0..total_frames {
++                for c in 0..ch {
++                    let v = decoded[(f / 64) * ch + c][f % 64];
++                    out.extend_from_slice(&v.to_le_bytes());
++                }
++            }
++        }
++        _ => return Err("unsupported AIFF-C compression type"),
++    }
++
++    if out.is_empty() {
++        return Err("decoded no audio data");
++    }
++    Ok(SymphoniaDecodedToPcm {
++        bytes: out,
++        sample_rate,
++        channels: channels as u32,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn make_aifc(comp: &[u8; 4], channels: u16, frames: u32, bits: u16, data: &[u8]) -> Vec<u8> {
++        let mut comm = Vec::new();
++        comm.extend_from_slice(&channels.to_be_bytes());
++        comm.extend_from_slice(&frames.to_be_bytes());
++        comm.extend_from_slice(&bits.to_be_bytes());
++        // 44100 Hz as 80-bit extended: 0x400E AC44 0000 0000 0000
++        comm.extend_from_slice(&[0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]);
++        comm.extend_from_slice(comp);
++        comm.extend_from_slice(&[0, 0]); // empty pstring + pad
++        let mut ssnd = vec![0u8; 8];
++        ssnd.extend_from_slice(data);
++        let mut body = b"AIFC".to_vec();
++        body.extend_from_slice(b"COMM");
++        body.extend_from_slice(&(comm.len() as u32).to_be_bytes());
++        body.extend_from_slice(&comm);
++        body.extend_from_slice(b"SSND");
++        body.extend_from_slice(&(ssnd.len() as u32).to_be_bytes());
++        body.extend_from_slice(&ssnd);
++        let mut file = b"FORM".to_vec();
++        file.extend_from_slice(&(body.len() as u32).to_be_bytes());
++        file.extend_from_slice(&body);
++        file
++    }
++
++    #[test]
++    fn extended_44100() {
++        assert_eq!(read_extended(&[0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]), 44100.0);
++    }
++
++    #[test]
++    fn sowt_pcm() {
++        let f = make_aifc(b"sowt", 1, 2, 16, &[0x01, 0x00, 0xFF, 0x7F]);
++        let pcm = decode_aiff_to_pcm(Cursor::new(f)).unwrap();
++        assert_eq!(pcm.sample_rate, 44100);
++        assert_eq!(pcm.bytes, vec![0x01, 0x00, 0xFF, 0x7F]);
++    }
++
++    #[test]
++    fn ima4_silence_length() {
++        // One 64-frame mono block with a zeroed packet.
++        let f = make_aifc(b"ima4", 1, 64, 16, &[0u8; 34]);
++        let pcm = decode_aiff_to_pcm(Cursor::new(f)).unwrap();
++        assert_eq!(pcm.bytes.len(), 64 * 2);
++    }
++}
+diff --git a/src/audio/caf_decoder.rs b/src/audio/caf_decoder.rs
+index 8e44965..515dc3a 100644
+--- a/src/audio/caf_decoder.rs
++++ b/src/audio/caf_decoder.rs
+@@ -365,7 +365,7 @@ fn decode_caf_to_pcm_inner(file: Cursor<Vec<u8>>) -> Result<SymphoniaDecodedToPc
+ ///   `else { BIAS - t }`                     — negative sample (return negated)
+ ///
+ /// Reference: ITU-T Rec. G.711 (11/88); Sun Microsystems g711.c (public domain).
+-fn ulaw_to_linear(u_val: u8) -> i16 {
++pub(super) fn ulaw_to_linear(u_val: u8) -> i16 {
+     // Un-complement to obtain the normal µ-law value.
+     let u_val = !u_val;
+ 
+@@ -403,7 +403,7 @@ fn ulaw_to_linear(u_val: u8) -> i16 {
+ /// Output range ≈ ±32256.
+ ///
+ /// Reference: ITU-T Rec. G.711 (11/88); Sun Microsystems g711.c (public domain).
+-fn alaw_to_linear(a_val: u8) -> i16 {
++pub(super) fn alaw_to_linear(a_val: u8) -> i16 {
+     // Restore even-bit inversion used in A-law transmission.
+     let a_val = a_val ^ 0x55;
+ 
+diff --git a/src/frameworks/game_kit/gk_local_player.rs b/src/frameworks/game_kit/gk_local_player.rs
+index 459bc97..ab2ed93 100644
+--- a/src/frameworks/game_kit/gk_local_player.rs
++++ b/src/frameworks/game_kit/gk_local_player.rs
+@@ -181,6 +181,7 @@ pub const CLASSES: ClassExports = objc_classes! {
+ 
+     // alloc gives refcount=1 which is our singleton retain — do NOT
+     // autorelease here.
++    let env_fake = env.options.fake_game_center;
+     let player: id = msg![env; this alloc];
+     let player: id = msg![env; player init];
+ 
+@@ -198,6 +199,7 @@ pub const CLASSES: ClassExports = objc_classes! {
+         host.alias        = alias;
+         host.display_name = display;
+         host.friends      = friends;
++        host.authenticated = env_fake;
+     }
+ 
+     State::get(env).local_player = Some(player);
+@@ -354,7 +356,11 @@ pub const CLASSES: ClassExports = objc_classes! {
+ 
+     post_auth_change_notification(env);
+ 
+-    let error = make_not_authenticated_error(env);
++    let error = if env.options.fake_game_center {
++        nil
++    } else {
++        make_not_authenticated_error(env)
++    };
+     invoke_error_block(env, handler, error);
+     release_block(env, handler);
+ }
+@@ -416,7 +422,11 @@ pub const CLASSES: ClassExports = objc_classes! {
+     // itself may replace the stored handler, which releases it.
+     let handler = copy_block(env, handler);
+     post_auth_change_notification(env);
+-    let error = make_not_authenticated_error(env);
++    let error = if env.options.fake_game_center {
++        nil
++    } else {
++        make_not_authenticated_error(env)
++    };
+     invoke_vc_error_block(env, handler, nil, error);
+     release_block(env, handler);
+ }
+diff --git a/src/libc/unistd.rs b/src/libc/unistd.rs
+index 23463ee..250cc50 100644
+--- a/src/libc/unistd.rs
++++ b/src/libc/unistd.rs
+@@ -172,7 +172,7 @@ fn access(env: &mut Environment, path: ConstPtr<u8>, mode: i32) -> i32 {
+         // POSIX access() accepts any combination of F_OK/R_OK/W_OK/X_OK;
+         // reject unknown mode bits with EINVAL.
+         let valid_mode_bits = F_OK | R_OK | W_OK | X_OK;
+-        if mode & !valid_mode_bits != mode || mode == 0 {
++        if (mode & !valid_mode_bits) != 0 {
+             // Unknown mode bits: real access() returns -1 with EINVAL.
+             log!(
+                 "Warning: access(): unknown mode {:#x}; returning EINVAL.",
+diff --git a/src/options.rs b/src/options.rs
+index 267de98..b2adefd 100644
+--- a/src/options.rs
++++ b/src/options.rs
+@@ -217,6 +217,8 @@ pub struct Options {
+     /// Apps that are ES 2.0-only will fail to create a context with this set.
+     pub force_gles1_context: bool,
+     pub network_access: bool,
++    /// Pretend the GameKit local player is signed in (`--fake-game-center`).
++    pub fake_game_center: bool,
+     pub popup_errors: bool,
+     pub dumping_options: DumpingOptions,
+     pub dumping_file: PathBuf,
+@@ -347,6 +349,7 @@ impl Default for Options {
+                 })
+                 .unwrap_or(false),
+             network_access: false,
++            fake_game_center: false,
+             popup_errors: true,
+             dumping_options: Default::default(),
+             dumping_file: crate::paths::user_data_base_path().join("DUMP.txt"),
+@@ -663,6 +666,10 @@ impl Options {
+             self.network_access = true;
+         } else if arg == "--no-network-access" {
+             self.network_access = false;
++        } else if arg == "--fake-game-center" {
++            self.fake_game_center = true;
++        } else if arg == "--no-fake-game-center" {
++            self.fake_game_center = false;
+         } else if arg == "--no-error-popup" {
+             self.popup_errors = false;
+         } else if let Some(values) = arg.strip_prefix("--dump=") {
